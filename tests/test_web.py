@@ -8,7 +8,7 @@ from typing import Any
 from aiohttp.test_utils import TestClient, TestServer
 
 from atv_remote import web
-from atv_remote.core import COMMANDS
+from atv_remote.core import COMMAND_NAMES
 
 OK_HOST = {"Host": f"127.0.0.1:{web.PORT}"}
 POST = {**OK_HOST, web.CSRF_HEADER: "1"}
@@ -22,7 +22,7 @@ class FakeController:
         return {"status": "connected", "devices": []}
 
     async def command(self, name: str) -> None:
-        if name not in COMMANDS:
+        if name not in COMMAND_NAMES:
             raise ValueError(f"unknown command {name}")
         self.sent.append(name)
 
@@ -79,5 +79,5 @@ def test_every_ui_command_exists() -> None:
     assert keymap, "KEYS map not found in index.html"
     keys = set(re.findall(r':\s*"([a-z_]+)"', keymap.group(1)))
     pad = {"up", "down", "left", "right", "select", "select_hold"}
-    missing = (buttons | keys | pad) - COMMANDS.keys()
+    missing = (buttons | keys | pad) - COMMAND_NAMES
     assert not missing, f"UI sends commands the controller lacks: {missing}"

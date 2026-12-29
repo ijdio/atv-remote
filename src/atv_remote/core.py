@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from pathlib import Path
@@ -30,6 +31,7 @@ from pyatv.interface import (
     PowerListener,
     PushListener,
 )
+from pyatv.protocols.companion.api import SystemStatus
 from pyatv.storage.file_storage import FileStorage
 
 log = logging.getLogger("atv_remote")
@@ -45,11 +47,28 @@ def _rc(name: str, *args: Any) -> Callable[[AppleTV], Awaitable[None]]:
     return lambda atv: getattr(atv.remote_control, name)(*args)
 
 
-async def _power_toggle(atv: AppleTV) -> None:
-    if atv.power.power_state == PowerState.On:
-        await atv.power.turn_off()
-    else:
-        await atv.power.turn_on()
+# An Apple TV doesn't always say that it was turned on or off, and pyatv only
+# listens. So it is asked, for as long as somebody looks at the state.
+POWER_EVERY = 2.0  # seconds between two questions
+POWER_TIMEOUT = 3.0
+WATCHED_FOR = 10.0  # seconds that one look at the state counts for
+
+
+async def _ask_power(atv: AppleTV) -> PowerState:
+    """Ask the Apple TV itself; Unknown when it can't be asked."""
+    try:
+        companion = atv.power.get(Protocol.Companion)
+        status = await asyncio.wait_for(
+            companion.api.fetch_attention_state(), POWER_TIMEOUT
+        )
+    except Exception as exc:  # noqa: BLE001 - pyatv internals, or no answer
+        log.debug("couldn't ask for the power state: %s", exc)
+        return PowerState.Unknown
+    if status == SystemStatus.Asleep:
+        return PowerState.Off
+    if status in (SystemStatus.Screensaver, SystemStatus.Awake, SystemStatus.Idle):
+        return PowerState.On
+    return PowerState.Unknown
 
 
 COMMANDS: dict[str, Callable[[AppleTV], Awaitable[None]]] = {
@@ -71,10 +90,11 @@ COMMANDS: dict[str, Callable[[AppleTV], Awaitable[None]]] = {
     "skip_backward": _rc("skip_backward"),
     "volume_up": lambda atv: atv.audio.volume_up(),
     "volume_down": lambda atv: atv.audio.volume_down(),
-    "power": _power_toggle,
     "turn_on": lambda atv: atv.power.turn_on(),
     "turn_off": lambda atv: atv.power.turn_off(),
 }
+TOGGLE = "power"  # turn_on or turn_off, whichever it isn't
+COMMAND_NAMES = frozenset(COMMANDS) | {TOGGLE}
 
 
 def _is_apple_tv(config: BaseConfig) -> bool:
@@ -105,6 +125,9 @@ class Controller(PushListener, PowerListener, DeviceListener):
         self._pairing_queue: list[Protocol] = []
         self._connect_lock = asyncio.Lock()
         self._reconnect_task: asyncio.Task | None = None
+        self._power = PowerState.Unknown  # what it last said itself
+        self._power_task: asyncio.Task | None = None
+        self._looked = float("-inf")  # when somebody last asked for the state
 
     # ---- thread bridge -------------------------------------------------
     def submit(self, coro: Awaitable[Any]) -> Future:
@@ -113,18 +136,14 @@ class Controller(PushListener, PowerListener, DeviceListener):
     def snapshot(self) -> dict[str, Any]:
         """Plain-data view of state; safe to hand to other threads / JSON."""
         current = self.devices.get(self.current_id) if self.current_id else None
-        power = None
-        if self.atv is not None:
-            try:
-                power = self.atv.power.power_state.name.lower()
-            except Exception:  # noqa: BLE001 - not supported on some setups
-                power = None
+        self._looked = time.monotonic()
+        power = self._power_state()
         return {
             "status": self.status,
             "error": self.error,
             "current": self.current_id,
             "current_name": current.name if current else None,
-            "power": power,
+            "power": power.name.lower() if power else None,
             "playing": self.playing,
             "app": self.app_name,
             "artwork_id": self.artwork_id,
@@ -145,6 +164,30 @@ class Controller(PushListener, PowerListener, DeviceListener):
                 )
             ],
         }
+
+    def _power_state(self) -> PowerState | None:
+        if self.atv is None:
+            return None
+        if self._power != PowerState.Unknown:
+            return self._power
+        try:
+            return self.atv.power.power_state
+        except Exception:  # noqa: BLE001 - not supported on some setups
+            return None
+
+    async def refresh_power(self) -> None:
+        atv = self.atv
+        if atv is None:
+            return
+        state = await _ask_power(atv)
+        if self.atv is atv and state != PowerState.Unknown:
+            self._power = state
+
+    async def _watch_power(self) -> None:
+        while True:
+            if time.monotonic() - self._looked < WATCHED_FOR:
+                await self.refresh_power()
+            await asyncio.sleep(POWER_EVERY)
 
     # ---- lifecycle -----------------------------------------------------
     async def start(self) -> None:
@@ -207,6 +250,8 @@ class Controller(PushListener, PowerListener, DeviceListener):
                 self._schedule_reconnect(rescan=True)
                 return
             self.atv = atv
+            self._power = PowerState.Unknown
+            self._power_task = self.loop.create_task(self._watch_power())
             atv.listener = self
             atv.power.listener = self
             atv.push_updater.listener = self
@@ -222,6 +267,7 @@ class Controller(PushListener, PowerListener, DeviceListener):
         if self._reconnect_task:
             self._reconnect_task.cancel()
             self._reconnect_task = None
+        self._stop_power_watch()
         atv, self.atv = self.atv, None
         self.playing = self.app_name = self.artwork_id = None
         self._artwork = None
@@ -230,6 +276,12 @@ class Controller(PushListener, PowerListener, DeviceListener):
             with contextlib.suppress(Exception):
                 atv.push_updater.stop()
             await asyncio.gather(*atv.close(), return_exceptions=True)
+
+    def _stop_power_watch(self) -> None:
+        if self._power_task:
+            self._power_task.cancel()
+            self._power_task = None
+        self._power = PowerState.Unknown
 
     def _schedule_reconnect(self, rescan: bool = False, delay: float = 5.0) -> None:
         if self._reconnect_task and not self._reconnect_task.done():
@@ -253,14 +305,16 @@ class Controller(PushListener, PowerListener, DeviceListener):
 
     # ---- commands ------------------------------------------------------
     async def command(self, name: str) -> None:
-        func = COMMANDS.get(name)
-        if func is None:
+        if name not in COMMAND_NAMES:
             raise ValueError(f"unknown command {name}")
         if self.atv is None:
             await self.connect()
         if self.atv is None:
             raise RuntimeError(f"not connected ({self.status})")
-        await func(self.atv)
+        if name == TOGGLE:
+            await self.refresh_power()  # or it is turned on when it is on already
+            name = "turn_off" if self._power_state() == PowerState.On else "turn_on"
+        await COMMANDS[name](self.atv)
 
     async def app_list(self) -> list[dict[str, str]]:
         if self.atv is None:
@@ -384,9 +438,12 @@ class Controller(PushListener, PowerListener, DeviceListener):
 
     def powerstate_update(self, old_state: PowerState, new_state: PowerState) -> None:
         log.info("power %s -> %s", old_state.name, new_state.name)
+        if new_state != PowerState.Unknown:
+            self._power = new_state
 
     def connection_lost(self, exception: Exception) -> None:
         log.warning("connection lost: %s", exception)
+        self._stop_power_watch()
         self.atv = None
         self.status = "offline"
         self._schedule_reconnect(rescan=True, delay=2)

@@ -52,6 +52,7 @@ def _rc(name: str, *args: Any) -> Callable[[AppleTV], Awaitable[None]]:
 POWER_EVERY = 2.0  # seconds between two questions
 POWER_TIMEOUT = 3.0
 WATCHED_FOR = 10.0  # seconds that one look at the state counts for
+RECONNECT_AFTER = 2.0  # seconds between a dropped connection and a new one
 
 
 async def _ask_power(atv: AppleTV) -> PowerState:
@@ -125,6 +126,7 @@ class Controller(PushListener, PowerListener, DeviceListener):
         self._pairing_queue: list[Protocol] = []
         self._connect_lock = asyncio.Lock()
         self._reconnect_task: asyncio.Task | None = None
+        self._closing: asyncio.Task | None = None  # held, or it may be collected
         self._power = PowerState.Unknown  # what it last said itself
         self._power_task: asyncio.Task | None = None
         self._looked = float("-inf")  # when somebody last asked for the state
@@ -267,14 +269,29 @@ class Controller(PushListener, PowerListener, DeviceListener):
         if self._reconnect_task:
             self._reconnect_task.cancel()
             self._reconnect_task = None
+        atv = self._forget()
+        if atv is not None:
+            await self._close(atv)
+
+    def _forget(self) -> AppleTV | None:
+        """Drop everything that came from the current connection, and return it.
+
+        Each of its protocols reports its own end, some of them late. Nobody
+        listens to that any more, or it would end the next connection.
+        """
         self._stop_power_watch()
         atv, self.atv = self.atv, None
         self.playing = self.app_name = self.artwork_id = None
         self._artwork = None
         if atv is not None:
             atv.listener = None
-            with contextlib.suppress(Exception):
-                atv.push_updater.stop()
+        return atv
+
+    @staticmethod
+    async def _close(atv: AppleTV) -> None:
+        with contextlib.suppress(Exception):
+            atv.push_updater.stop()
+        with contextlib.suppress(Exception):
             await asyncio.gather(*atv.close(), return_exceptions=True)
 
     def _stop_power_watch(self) -> None:
@@ -443,13 +460,23 @@ class Controller(PushListener, PowerListener, DeviceListener):
 
     def connection_lost(self, exception: Exception) -> None:
         log.warning("connection lost: %s", exception)
-        self._stop_power_watch()
-        self.atv = None
-        self.status = "offline"
-        self._schedule_reconnect(rescan=True, delay=2)
+        self._dropped()
 
     def connection_closed(self) -> None:
-        log.info("connection closed")
+        # The Apple TV hung up. _disconnect() stops listening before it closes, so
+        # this is never our own doing.
+        log.warning("connection closed by the Apple TV")
+        self._dropped()
+
+    def _dropped(self) -> None:
+        """Let go of a dead connection and make a new one."""
+        atv = self._forget()
+        if atv is None:
+            return
+        self.status = "offline"
+        # Not from in here: pyatv is still in the middle of telling us.
+        self._closing = self.loop.create_task(self._close(atv))
+        self._schedule_reconnect(rescan=True, delay=RECONNECT_AFTER)
 
     async def _refresh_app(self) -> None:
         try:

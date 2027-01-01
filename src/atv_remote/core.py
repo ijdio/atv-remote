@@ -19,6 +19,7 @@ from pyatv import exceptions
 from pyatv.const import (
     DeviceState,
     InputAction,
+    KeyboardFocusState,
     OperatingSystem,
     PowerState,
     Protocol,
@@ -119,6 +120,7 @@ class Controller(PushListener, PowerListener, DeviceListener):
         )
         self.error: str | None = None
         self.playing: dict[str, Any] | None = None
+        self._played_at = 0.0  # when it last said what plays
         self.app_name: str | None = None
         self.artwork_id: str | None = None
         self._artwork: tuple[str, bytes, str] | None = None  # (id, bytes, mime)
@@ -146,7 +148,8 @@ class Controller(PushListener, PowerListener, DeviceListener):
             "current": self.current_id,
             "current_name": current.name if current else None,
             "power": power.name.lower() if power else None,
-            "playing": self.playing,
+            "playing": self._playing_now(),
+            "typing": self._typing(),
             "app": self.app_name,
             "artwork_id": self.artwork_id,
             "pairing": (
@@ -166,6 +169,34 @@ class Controller(PushListener, PowerListener, DeviceListener):
                 )
             ],
         }
+
+    def _playing_now(self) -> dict[str, Any] | None:
+        """What plays, with `elapsed`: where it is now, in seconds.
+
+        `position` is from the last time the Apple TV said something, which it
+        only does when something changes, and that can be an hour ago.
+        """
+        if self.playing is None:
+            return None
+        elapsed, total = self.playing.get("position"), self.playing.get("total")
+        if elapsed is not None and self.playing.get("state") == "playing":
+            elapsed += int(time.monotonic() - self._played_at)
+            if total:
+                elapsed = min(elapsed, total)
+        return {**self.playing, "elapsed": elapsed}
+
+    def _typing(self) -> bool | None:
+        """Whether the Apple TV asks for text. None when it can't be known."""
+        if self.atv is None:
+            return None
+        try:
+            state = self.atv.keyboard.text_focus_state
+        except Exception:  # noqa: BLE001
+            return None
+        return {
+            KeyboardFocusState.Focused: True,
+            KeyboardFocusState.Unfocused: False,
+        }.get(state)
 
     def _power_state(self) -> PowerState | None:
         if self.atv is None:
@@ -429,6 +460,7 @@ class Controller(PushListener, PowerListener, DeviceListener):
 
     # ---- pyatv listener callbacks (called on the loop) -----------------
     def playstatus_update(self, updater, playstatus: Playing) -> None:
+        self._played_at = time.monotonic()
         idle = playstatus.device_state in (DeviceState.Idle, DeviceState.Stopped)
         self.playing = (
             None
